@@ -128,6 +128,17 @@ func TestHandleExploreTweetsSearchAndFilter(t *testing.T) {
 	byAuthor := get("?author=ALICE")
 	assert.EqualValues(t, 2, byAuthor["total"])
 
+	// ids= picks specific bookmarks, in the usual order, ignoring paging.
+	byIDs := get("?ids=3,1,nope&page=9")
+	assert.EqualValues(t, 2, byIDs["total"])
+	idItems := byIDs["items"].([]any)
+	require.Len(t, idItems, 2)
+	assert.Equal(t, "1", idItems[0].(map[string]any)["id"])
+	assert.Equal(t, "3", idItems[1].(map[string]any)["id"])
+	rec := httptest.NewRecorder()
+	handleExploreTweets(rec, httptest.NewRequest(http.MethodGet, "/api/explore/tweets?ids=,", nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
 	oldest := get("?sort=oldest")
 	assert.Equal(t, "2", oldest["items"].([]any)[0].(map[string]any)["id"])
 
@@ -266,17 +277,51 @@ func TestHandleExploreMissingAndDelete(t *testing.T) {
 	carolFile := "twitter-@carol-" + carolCreated.Format("20060102-150405") + "-4-0.jpg"
 	require.NoError(t, os.WriteFile(filepath.Join(mediaDir, carolFile), []byte("x"), 0o644))
 
-	// Only Bob is listed: his downloaded photo is fully gone from disk.
-	payload := getMissing()
-	assert.EqualValues(t, 1, payload["total"])
-	item := payload["items"].([]any)[0].(map[string]any)
-	assert.Equal(t, "3", item["id"])
-	assert.Equal(t, true, item["media"].([]any)[0].(map[string]any)["missing"])
+	// Dave's video gave up after every retry → listed, flagged failed.
+	require.NoError(t, store.DB.Create(&store.TweetModel{
+		ID: "5", Name: "Dave", ScreenName: "dave", CreatedAt: carolCreated,
+		SyncedAt: time.Date(2025, 5, 1, 0, 0, 0, 0, time.Local),
+		Media: []store.MediaModel{
+			{ID: "m5", TweetID: "5", Type: "video", URL: "https://video.twimg.com/v.mp4", Failed: true, RetryCount: 3},
+		},
+	}).Error)
+	require.NoError(t, store.DB.Create(&store.AccountBookmarkModel{
+		AccountID: accounts.Resolve(""), TweetID: "5", SyncedAt: time.Now(),
+	}).Error)
+	// Erin's photo also gave up, but her other photo is on disk → not listed.
+	require.NoError(t, store.DB.Create(&store.TweetModel{
+		ID: "6", Name: "Erin", ScreenName: "erin", CreatedAt: carolCreated,
+		Media: []store.MediaModel{
+			{ID: "m6a", TweetID: "6", Index: 0, Type: "photo", URL: "https://pbs.twimg.com/media/e.jpg", Downloaded: true},
+			{ID: "m6b", TweetID: "6", Index: 1, Type: "photo", URL: "https://pbs.twimg.com/media/f.jpg", Failed: true},
+		},
+	}).Error)
+	erinFile := "twitter-@erin-" + carolCreated.Format("20060102-150405") + "-6-0.jpg"
+	require.NoError(t, os.WriteFile(filepath.Join(mediaDir, erinFile), []byte("x"), 0o644))
 
-	// Restore the file → nothing is missing anymore.
+	// Bob (photo fully gone from disk) and Dave (download gave up) are listed.
+	payload := getMissing()
+	assert.EqualValues(t, 2, payload["total"])
+	items := payload["items"].([]any)
+	bob := items[0].(map[string]any)
+	assert.Equal(t, "3", bob["id"])
+	assert.Equal(t, true, bob["media"].([]any)[0].(map[string]any)["missing"])
+	dave := items[1].(map[string]any)
+	assert.Equal(t, "5", dave["id"])
+	daveMedia := dave["media"].([]any)[0].(map[string]any)
+	assert.Equal(t, true, daveMedia["failed"])
+	assert.Nil(t, daveMedia["missing"])
+
+	// Restore Bob's file → only the given-up download remains.
 	name := "twitter-@bob-" +
 		time.Date(2025, 3, 1, 12, 0, 0, 0, time.Local).Format("20060102-150405") + "-3.jpg"
 	require.NoError(t, os.WriteFile(filepath.Join(mediaDir, name), []byte("x"), 0o644))
+	payload = getMissing()
+	assert.EqualValues(t, 1, payload["total"])
+	assert.Equal(t, "5", payload["items"].([]any)[0].(map[string]any)["id"])
+	// Retrying the download clears it from the tab.
+	require.NoError(t, store.DB.Model(&store.MediaModel{}).Where("id = ?", "m5").
+		Update("failed", false).Error)
 	assert.EqualValues(t, 0, getMissing()["total"])
 
 	// Delete the bookmark along with its file.
@@ -293,8 +338,8 @@ func TestHandleExploreMissingAndDelete(t *testing.T) {
 	var tweetCount, mediaCount int64
 	require.NoError(t, store.DB.Model(&store.TweetModel{}).Count(&tweetCount).Error)
 	require.NoError(t, store.DB.Model(&store.MediaModel{}).Count(&mediaCount).Error)
-	assert.EqualValues(t, 3, tweetCount)
-	assert.EqualValues(t, 2, mediaCount) // Carol's media rows remain
+	assert.EqualValues(t, 5, tweetCount)
+	assert.EqualValues(t, 5, mediaCount) // Carol's, Dave's and Erin's media rows remain
 
 	// Unknown id → 404.
 	rec404 := httptest.NewRecorder()
@@ -410,13 +455,24 @@ func TestHandleExploreMissingFix(t *testing.T) {
 	cfg.MediaDir = mediaDir
 	t.Cleanup(config.SwapForTest(cfg))
 
+	// Dave's only download gave up after every retry → removed alongside Bob.
+	require.NoError(t, store.DB.Create(&store.TweetModel{
+		ID: "5", Name: "Dave", ScreenName: "dave", CreatedAt: time.Date(2025, 4, 1, 12, 0, 0, 0, time.Local),
+		Media: []store.MediaModel{
+			{ID: "m5", TweetID: "5", Type: "video", URL: "https://video.twimg.com/v.mp4", Failed: true, RetryCount: 3},
+		},
+	}).Error)
+	require.NoError(t, store.DB.Create(&store.AccountBookmarkModel{
+		AccountID: accounts.Resolve(""), TweetID: "5", SyncedAt: time.Now(),
+	}).Error)
+
 	// Bob's downloaded photo is gone from disk → removed in one call.
 	rec := httptest.NewRecorder()
 	handleExploreMissingFix(rec, httptest.NewRequest(http.MethodPost, "/api/explore/missing/fix", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
 	var resp map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.EqualValues(t, 1, resp["removed"])
+	assert.EqualValues(t, 2, resp["removed"])
 
 	var tweetCount int64
 	require.NoError(t, store.DB.Model(&store.TweetModel{}).Count(&tweetCount).Error)

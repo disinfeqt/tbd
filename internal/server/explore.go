@@ -285,6 +285,7 @@ type exploreMediaItem struct {
 	Downloaded bool   `json:"downloaded"`
 	File       string `json:"file,omitempty"`
 	Missing    bool   `json:"missing,omitempty"` // downloaded, but the file is gone from disk
+	Failed     bool   `json:"failed,omitempty"`  // download gave up after every retry
 	Width      int    `json:"width,omitempty"`
 	Height     int    `json:"height,omitempty"`
 	DurationMs int    `json:"duration_ms,omitempty"`
@@ -343,12 +344,29 @@ func handleExploreTweets(w http.ResponseWriter, r *http.Request) {
 	if page < 1 {
 		page = 1
 	}
+	// ids=a,b,c narrows to specific bookmarks, unpaged: the dashboard uses it
+	// to refresh cards already on screen once their downloads land.
+	var ids []string
+	if raw := r.URL.Query().Get("ids"); raw != "" {
+		for _, id := range strings.Split(raw, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 || len(ids) > 500 {
+			http.Error(w, "Invalid ids", http.StatusBadRequest)
+			return
+		}
+	}
 
 	// Search and author filters, without the media-type filter, so the same
 	// base can also produce the per-type tab counts.
 	accountID := requestAccount(r)
 	applyBaseFilters := func() *gorm.DB {
 		query := scopeToAccount(store.DB.Model(&store.TweetModel{}), accountID)
+		if len(ids) > 0 {
+			query = query.Where("id IN ?", ids)
+		}
 		if q != "" {
 			like := "%" + escapeLike(q) + "%"
 			// full_text is stored HTML-escaped, so "&" in a query must also
@@ -419,13 +437,17 @@ func handleExploreTweets(w http.ResponseWriter, r *http.Request) {
 		counts[key] = n
 	}
 
+	offset, limit := (page-1)*explorePageSize, explorePageSize
+	if len(ids) > 0 {
+		offset, limit = 0, len(ids)
+	}
 	var tweets []store.TweetModel
 	if err := applyFilters().
 		Select("id", "account_id", "name", "screen_name", "full_text", "created_at", "permanent_url", "raw_json").
 		Preload("Media", func(db *gorm.DB) *gorm.DB { return db.Order(`"index" ASC`) }).
 		Order(sortOrder).
-		Offset((page - 1) * explorePageSize).
-		Limit(explorePageSize).
+		Offset(offset).
+		Limit(limit).
 		Find(&tweets).Error; err != nil {
 		logx.Error(eris.Wrap(err, "Failed to query explore tweets"))
 		http.Error(w, "Database error", http.StatusInternalServerError)
@@ -468,6 +490,7 @@ func exploreItemFromTweet(tweet *store.TweetModel) exploreTweetItem {
 		mi := exploreMediaItem{
 			Type:       media.Type,
 			Downloaded: media.Downloaded,
+			Failed:     media.Failed,
 			AccountID:  tweet.AccountID,
 		}
 		if media.Downloaded {
@@ -553,70 +576,90 @@ func handleExploreAuthors(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleExploreMissing lists bookmarks whose downloaded media files are all
-// gone from disk (each vanished file flagged). A bookmark with at least one
-// surviving file is not considered missing — same rule as -fix-deleted-media.
-func handleExploreMissing(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+// errMediaDirInaccessible means the account's media folder is gone (an
+// unmounted drive, say): nothing can be declared missing without it.
+var errMediaDirInaccessible = errors.New("media folder is not accessible")
 
-	accountID := requestAccount(r)
-
+// lostBookmarks finds the account's bookmarks with nothing usable on disk:
+// every downloaded media file is gone (each vanished file flagged missing),
+// or a download gave up after every retry (flagged failed) and no other file
+// survives. A bookmark with at least one surviving file is never a candidate
+// — the same rule as -fix-deleted-media, extended to given-up downloads. It
+// returns the display items alongside the rows they came from, so the
+// Missing tab and its "Remove all" always agree on the set.
+func lostBookmarks(accountID string) ([]exploreTweetItem, []store.TweetModel, error) {
 	var tweets []store.TweetModel
-	if err := scopeToAccount(store.DB.Model(&store.TweetModel{}), accountID).
+	candidates := store.DB.
 		Where("EXISTS (SELECT 1 FROM media WHERE media.tweet_id = tweets.id AND media.downloaded = ?)", true).
+		Or("EXISTS (SELECT 1 FROM media WHERE media.tweet_id = tweets.id AND media.failed = ?)", true)
+	if err := scopeToAccount(store.DB.Model(&store.TweetModel{}), accountID).
+		Where(candidates).
 		Preload("Media", func(db *gorm.DB) *gorm.DB { return db.Order(`"index" ASC`) }).
 		Order("synced_at DESC, created_at DESC").
 		Find(&tweets).Error; err != nil {
-		logx.Error(eris.Wrap(err, "Failed to query tweets for missing media"))
-		http.Error(w, "Database error", http.StatusInternalServerError)
-		return
+		return nil, nil, eris.Wrap(err, "failed to query tweets for missing media")
 	}
 
+	items := []exploreTweetItem{}
 	if len(tweets) == 0 {
-		writeJSON(w, map[string]any{"total": 0, "items": []exploreTweetItem{}})
-		return
+		return items, nil, nil
 	}
 	// Nothing downloaded can be declared missing when the folder itself is
 	// gone — an unmounted drive would otherwise empty the whole archive.
 	if info, err := os.Stat(accounts.MediaDir(accountID)); err != nil || !info.IsDir() {
-		http.Error(w, "Media folder is not accessible", http.StatusInternalServerError)
-		return
+		return nil, nil, errMediaDirInaccessible
 	}
 	// Shared bookmarks live in their owning account's folder, which can be a
-	// different one — and equally unreachable. Check each folder once; files
-	// in an unreachable folder cannot be proven gone.
-	dirOK := map[string]bool{}
-	dirAccessible := func(dir string) bool {
-		ok, seen := dirOK[dir]
+	// different one — and equally unreachable. Read each folder once: on a
+	// network share a stat per file costs a round-trip each, and there are
+	// hundreds of them, so the listing is checked in memory and only a name
+	// that is absent from it is confirmed with a stat (exact semantics, near
+	// zero extra cost). Files in an unreachable folder cannot be proven gone.
+	dirNames := map[string]map[string]bool{} // dir → set of entries; nil when unreachable
+	dirListing := func(dir string) map[string]bool {
+		names, seen := dirNames[dir]
 		if !seen {
-			info, err := os.Stat(dir)
-			ok = err == nil && info.IsDir()
-			dirOK[dir] = ok
+			if entries, err := os.ReadDir(dir); err == nil {
+				names = make(map[string]bool, len(entries))
+				for _, entry := range entries {
+					names[entry.Name()] = true
+				}
+			}
+			dirNames[dir] = names
 		}
-		return ok
+		return names
+	}
+	fileGone := func(dir string, names map[string]bool, name string) bool {
+		if names[name] {
+			return false
+		}
+		_, err := os.Stat(filepath.Join(dir, name))
+		return errors.Is(err, fs.ErrNotExist)
 	}
 
-	items := []exploreTweetItem{}
+	var rows []store.TweetModel
 	for i := range tweets {
 		item := exploreItemFromTweet(&tweets[i])
 		mediaDir := accounts.MediaDir(tweets[i].AccountID)
-		if !dirAccessible(mediaDir) {
+		names := dirListing(mediaDir)
+		if names == nil {
 			continue
 		}
 		verified := false
 		present := false
 		for j := range item.Media {
 			mi := &item.Media[j]
+			if mi.Failed {
+				verified = true // gave up: provably nothing on disk for this one
+				continue
+			}
 			if mi.File == "" {
 				if mi.Downloaded {
 					present = true // cannot compute the filename, so cannot prove it is gone
 				}
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(mediaDir, mi.File)); errors.Is(err, fs.ErrNotExist) {
+			if fileGone(mediaDir, names, mi.File) {
 				mi.Missing = true
 				verified = true
 			} else {
@@ -625,7 +668,28 @@ func handleExploreMissing(w http.ResponseWriter, r *http.Request) {
 		}
 		if verified && !present {
 			items = append(items, item)
+			rows = append(rows, tweets[i])
 		}
+	}
+	return items, rows, nil
+}
+
+// handleExploreMissing lists the bookmarks lostBookmarks finds.
+func handleExploreMissing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	items, _, err := lostBookmarks(requestAccount(r))
+	if errors.Is(err, errMediaDirInaccessible) {
+		http.Error(w, "Media folder is not accessible", http.StatusInternalServerError)
+		return
+	}
+	if err != nil {
+		logx.Error(eris.Wrap(err, "Failed to list bookmarks with missing media"))
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		return
 	}
 
 	writeJSON(w, map[string]any{
@@ -634,25 +698,30 @@ func handleExploreMissing(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleExploreMissingFix removes every bookmark whose downloaded media files
-// are all gone from disk — the dashboard equivalent of -fix-deleted-media.
+// handleExploreMissingFix removes every bookmark the Missing tab lists — the
+// dashboard equivalent of -fix-deleted-media, scoped to the account on screen.
 func handleExploreMissingFix(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	tweets, err := download.FindTweetsWithDeletedMedia()
-	if err != nil {
-		logx.Error(eris.Wrap(err, "Failed to find bookmarks with deleted media"))
+	accountID := requestAccount(r)
+	_, tweets, err := lostBookmarks(accountID)
+	if errors.Is(err, errMediaDirInaccessible) {
 		http.Error(w, "Media folder is not accessible", http.StatusInternalServerError)
+		return
+	}
+	if err != nil {
+		logx.Error(eris.Wrap(err, "Failed to find bookmarks with missing media"))
+		http.Error(w, "Database error", http.StatusInternalServerError)
 		return
 	}
 
 	// Only what the account on screen can see gets removed.
-	removed, err := removeBookmarks(requestAccount(r), tweets)
+	removed, err := removeBookmarks(accountID, tweets)
 	if err != nil {
-		logx.Error(eris.Wrap(err, "Failed to remove bookmarks with deleted media"))
+		logx.Error(eris.Wrap(err, "Failed to remove bookmarks with missing media"))
 		http.Error(w, "Database error", http.StatusInternalServerError)
 		return
 	}

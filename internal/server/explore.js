@@ -17,6 +17,12 @@ const TYPE_LABELS = {
   video: "video",
   animated_gif: "GIF",
 };
+// Why a media item has no file to show.
+function statusNote(m) {
+  if (m.missing) return " · file missing";
+  if (m.failed) return " · download failed";
+  return " · not downloaded";
+}
 const KIND_TABS = [
   ["all", "All"],
   ["photo", "Photos"],
@@ -439,10 +445,7 @@ function card(t) {
       }
     } else {
       thumb.classList.add("pending");
-      thumb.append(
-        (TYPE_LABELS[lead.type] || lead.type) +
-          (lead.missing ? " · file missing" : " · not downloaded"),
-      );
+      thumb.append((TYPE_LABELS[lead.type] || lead.type) + statusNote(lead));
     }
     thumb.append(badgeEl(t));
     if (t.full_text) {
@@ -546,9 +549,15 @@ async function loadPage(append) {
 
 async function loadMissing() {
   const grid = $("#grid");
-  grid.classList.add("loading");
   $("#more").hidden = true;
   resetFixAll(true);
+  // Every downloaded file gets checked on disk, which can take seconds on a
+  // network share — say so instead of leaving the last tab's cards dimmed.
+  state.items = [];
+  cardNodes = [];
+  grid.textContent = "";
+  grid.append(el("div", "empty checking", "Checking files on disk…"));
+  $("#count").textContent = "checking…";
 
   const data = await fetchInto(
     withAccount("/api/explore/missing"),
@@ -570,7 +579,7 @@ async function loadMissing() {
       el(
         "div",
         "empty",
-        "No missing files — every downloaded media file is on disk.",
+        "Nothing missing — every downloaded file is on disk and no download has given up.",
       ),
     );
   }
@@ -1723,7 +1732,7 @@ function lbMediaEl(item, feed) {
       "pending",
       (TYPE_LABELS[item.type] || item.type) +
         (item.duration_ms ? " · " + fmtDuration(item.duration_ms) : "") +
-        (item.missing ? " · file missing" : " · not downloaded"),
+        statusNote(item),
     );
   }
   if (isMotion(item)) {
@@ -1937,7 +1946,7 @@ function decrementCounts(t) {
   if (kinds.size === 1 && kinds.has("photo")) dec("photo");
   if (kinds.has("video")) dec("video");
   if (kinds.has("animated_gif")) dec("gif");
-  if ((t.media || []).some((m) => m.missing)) dec("missing");
+  if ((t.media || []).some((m) => m.missing || m.failed)) dec("missing");
 }
 function showConfirm() {
   const t = state.items[lbIndex];
@@ -2025,6 +2034,57 @@ const fmtBytes = (n) => {
 };
 let dlWasBusy = false;
 let dlTimer = null;
+let dlLastDownloaded = null;
+
+/* ---- Swap in files as their downloads land ----
+   Cards are built once from a snapshot of the archive, so a "not
+   downloaded" placeholder would stay put after the worker fetches the file.
+   Re-fetch just the on-screen bookmarks still waiting on a file and replace
+   their cards in place — same masonry slot, no reflow of the rest. */
+let refreshingPending = false;
+async function refreshPendingCards() {
+  if (refreshingPending || state.type === "missing") return;
+  const waiting = state.items.filter((t) =>
+    (t.media || []).some((m) => !m.downloaded && !m.failed),
+  );
+  if (!waiting.length) return;
+  refreshingPending = true;
+  const gen = loadGen;
+  try {
+    for (let i = 0; i < waiting.length; i += 100) {
+      const ids = waiting.slice(i, i + 100).map((t) => t.id);
+      const p = new URLSearchParams({ ids: ids.join(",") });
+      if (state.account) p.set("account", state.account);
+      let data = null;
+      try {
+        const res = await fetch("/api/explore/tweets?" + p);
+        if (res.ok) data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!data || gen !== loadGen) return;
+      for (const fresh of data.items) {
+        const idx = state.items.findIndex((t) => t.id === fresh.id);
+        if (idx < 0) continue;
+        const files = (t) =>
+          (t.media || []).filter((m) => m.downloaded || m.failed).length;
+        if (files(fresh) === files(state.items[idx])) continue;
+        state.items[idx] = fresh;
+        const node = card(fresh);
+        if (cardNodes[idx]) cardNodes[idx].replaceWith(node);
+        cardNodes[idx] = node;
+        if (
+          idx === lbIndex &&
+          $("#lb").classList.contains("open") &&
+          !$("#lb").classList.contains("feed")
+        )
+          fillLb();
+      }
+    }
+  } finally {
+    refreshingPending = false;
+  }
+}
 // Parse time counts as checked: boot fetches setup itself.
 let setupCheckedAt = Date.now();
 async function pollDownloads() {
@@ -2071,6 +2131,15 @@ async function pollDownloads() {
     statsCache = null;
     loadStats().catch(() => {});
   }
+  // Files landed since the last poll — show them without a reload. Also
+  // runs on the drain edge, in case the last poll and the drain coincide.
+  if (
+    data &&
+    ((dlLastDownloaded != null && data.downloaded !== dlLastDownloaded) ||
+      (dlWasBusy && !busy))
+  )
+    refreshPendingCards().catch(() => {});
+  if (data) dlLastDownloaded = data.downloaded;
   // Setup status changes outside this tab — the script gets installed or
   // updated on x.com, or the app restarts with a newer bundled script.
   // Re-check on a slow cadence either way: a chip must appear the moment

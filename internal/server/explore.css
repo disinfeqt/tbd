@@ -1036,6 +1036,17 @@ header.page h1 button:focus-visible {
   text-align: center;
   padding: 48px 0;
 }
+.empty.checking {
+  animation: checking 1.2s ease-in-out infinite alternate;
+}
+@keyframes checking {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
+}
 
 /* ---- Lightbox ---- */
 #lb {
