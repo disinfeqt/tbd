@@ -60,7 +60,7 @@ func ReportStatus(force bool) {
 	var pending int64
 	var paused int64
 	var failed int64
-	if err := pendingQuery().Count(&pending).Error; err != nil {
+	if err := pendingQuery(offlineFolders{}).Count(&pending).Error; err != nil {
 		logx.Error(eris.Wrap(err, "Failed to count pending media"))
 	}
 	if err := store.DB.Model(&store.MediaModel{}).Where("downloaded = ? AND failed = ?", false, false).Count(&paused).Error; err == nil {
@@ -135,9 +135,24 @@ func shouldDownload(media store.MediaModel, videos, images bool) bool {
 // every Limit(5) batch and silently starve the whole queue. For unknown types
 // that means the same URL check — .mp4 files follow the video switch,
 // everything else the image switch, and a row with no type and no URL is
-// undownloadable and stays out.
-func pendingQuery() *gorm.DB {
+// undownloadable and stays out. The same goes for files bound for a folder
+// that is offline: skip leaves them out, so they wait without blocking
+// another account's downloads.
+func pendingQuery(skip offlineFolders) *gorm.DB {
 	current := config.Current()
+
+	// The LIKE patterns go in as arguments: a literal '%.mp4?%' would have
+	// its "?" taken for a placeholder, shifting every value after it.
+	args := []any{current.DownloadImages, current.DownloadVideos,
+		"%.mp4", "%.mp4?%", current.DownloadVideos, current.DownloadImages}
+	offline := ""
+	if len(skip.accounts) > 0 {
+		offline += " AND (accounts.id IS NULL OR accounts.id NOT IN ?)"
+		args = append(args, skip.accounts)
+	}
+	if skip.fallback {
+		offline += " AND accounts.id IS NOT NULL"
+	}
 
 	return store.DB.Model(&store.MediaModel{}).
 		Where("downloaded = ? AND failed = ?", false, false).
@@ -149,11 +164,10 @@ func pendingQuery() *gorm.DB {
 				OR (media.type IN ('video', 'animated_gif') AND COALESCE(accounts.download_videos, ?) = 1)
 				OR (media.type NOT IN ('photo', 'video', 'animated_gif')
 					AND NOT (media.type = '' AND media.url = '')
-					AND CASE WHEN media.url LIKE '%.mp4' OR media.url LIKE '%.mp4?%'
+					AND CASE WHEN media.url LIKE ? OR media.url LIKE ?
 						THEN COALESCE(accounts.download_videos, ?) = 1
 						ELSE COALESCE(accounts.download_images, ?) = 1 END)
-			))`, current.DownloadImages, current.DownloadVideos,
-			current.DownloadVideos, current.DownloadImages)
+			)`+offline+`)`, args...)
 }
 
 // maxConcurrentDownloads keeps small images flowing while a large video downloads,
@@ -161,10 +175,16 @@ func pendingQuery() *gorm.DB {
 const maxConcurrentDownloads = 3
 
 func ProcessQueue() {
+	// A NAS can drop at any moment. Files bound for a folder that is not
+	// there stay pending rather than failing: each attempt would only use up
+	// a retry, and three of those mark a perfectly good file as given up.
+	offline := checkFolders()
+	noteFolderChanges(offline)
+
 	// Fetch the batch first so the idle path (no pending media) costs one query.
 	var mediaList []store.MediaModel
 	// Find up to 5 pending downloads
-	if err := pendingQuery().Limit(5).Find(&mediaList).Error; err != nil {
+	if err := pendingQuery(offline).Limit(5).Find(&mediaList).Error; err != nil {
 		logx.Error(eris.Wrap(err, "Failed to query pending media"))
 		return
 	}
@@ -178,7 +198,7 @@ func ProcessQueue() {
 		logx.Error(eris.Wrap(err, "Failed to count total media"))
 		return
 	}
-	if err := pendingQuery().Count(&pending).Error; err != nil {
+	if err := pendingQuery(offlineFolders{}).Count(&pending).Error; err != nil {
 		logx.Error(eris.Wrap(err, "Failed to count pending media"))
 		return
 	}
@@ -219,6 +239,7 @@ func ProcessQueue() {
 	completed := total - pending
 	sem := make(chan struct{}, maxConcurrentDownloads)
 	var wg sync.WaitGroup
+	ready := map[string]error{} // media folder → why it cannot take files, if it cannot
 
 	for i := range mediaList {
 		media := &mediaList[i]
@@ -230,6 +251,12 @@ func ProcessQueue() {
 		if !ok {
 			continue // Count query failed above; the item stays pending for the next tick.
 		}
+		mediaDir := accounts.MediaDir(owners[media.TweetID])
+		dirErr, seen := ready[mediaDir]
+		if !seen {
+			dirErr = accounts.EnsureMediaDir(mediaDir)
+			ready[mediaDir] = dirErr
+		}
 
 		wg.Add(1)
 		sem <- struct{}{}
@@ -237,12 +264,22 @@ func ProcessQueue() {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			err := processMediaDownload(media, progressLabel, mediaCount)
+			// A folder that could not be made goes down the same path as a
+			// failed download, never a silent skip: skipped rows would come
+			// back in every batch and starve the rest of the queue.
+			err := dirErr
+			if err == nil {
+				err = processMediaDownload(media, progressLabel, mediaCount)
+			}
 			if err != nil {
 				logx.Error(eris.Wrapf(err, "Media ID: %s", media.ID))
-				media.RetryCount++
-				if media.RetryCount >= 3 {
-					media.Failed = true
+				// A folder that vanished mid-download is not this file's
+				// fault; it retries once the folder is back.
+				if accounts.CheckMediaDir(mediaDir) == nil {
+					media.RetryCount++
+					if media.RetryCount >= 3 {
+						media.Failed = true
+					}
 				}
 			} else {
 				media.Downloaded = true
@@ -360,11 +397,10 @@ func newTimedRequest(method string, urlStr string, timeout time.Duration) (*http
 	return req, cancel, nil
 }
 
+// downloadFile writes into a media folder that must already exist —
+// accounts.EnsureMediaDir decides that. Creating it here would rebuild the
+// path to an unmounted NAS on the local disk and report every file as saved.
 func downloadFile(urlStr string, outputPath string, modTime time.Time, progressLabel string) error {
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
-		return eris.Wrap(err, "failed to create media directory")
-	}
-
 	// 像原版一样校验文件大小
 	if fileInfo, err := os.Stat(outputPath); err == nil {
 		req, cancel, err := newTimedRequest(http.MethodHead, urlStr, headRequestTimeout)

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TBD
 // @namespace    https://github.com/disinfeqt/tbd
-// @version      1.1
+// @version      1.2
 // @description  Intercept X's bookmark responses, sync them to the local TBD app, and auto-scroll for more.
 // @author       disinfeqt
 // @match        https://x.com/*
@@ -155,6 +155,10 @@
     statusText: "Ready",
     statusTone: "neutral",
     timeout: null,
+    // The account's media folder (a NAS, an external drive) is not
+    // connected: bookmarks still save, but no file can land yet, so nothing
+    // here may read as a plain success.
+    mediaDirOffline: false,
     // Saved during this visit, against the whole library the local app holds.
     // libraryCount stays null until the app reports it, so we never show a
     // made-up 0.
@@ -479,6 +483,15 @@
       this.statusEl.innerText = this.statusText;
       this.statusEl.style.color = color;
       this.statusDot.style.background = color;
+      this.statusEl.title = this.mediaDirOffline
+        ? `${this.settings.media_dir} is not connected. Bookmarks still save; their files download once it is.`
+        : "";
+    },
+
+    setMediaDirOffline(offline) {
+      if (offline === this.mediaDirOffline) return;
+      this.mediaDirOffline = offline;
+      this.resetStatus();
     },
 
     updateStatus(text, tone = "neutral", autoReset = false) {
@@ -493,6 +506,13 @@
     },
 
     resetStatus() {
+      if (this.mediaDirOffline) {
+        this.updateStatus(
+          Scroller.active ? "Syncing · folder offline" : "Media folder offline",
+          "warning",
+        );
+        return;
+      }
       this.updateStatus(
         Scroller.active ? "Syncing" : "Ready",
         Scroller.active ? "active" : "neutral",
@@ -539,6 +559,7 @@
       };
       this.latestVersion = settings.latest_script_version || "";
       this.renderUpdateNotice();
+      this.setMediaDirOffline(settings.media_dir_offline === true);
       const handle = (settings.account && settings.account.handle) || "";
       this.titleEl.innerText = handle ? `@${handle}` : "TBD";
       this.titleEl.title = handle
@@ -747,14 +768,25 @@
 
           UI.addCounts(savedCount, libraryCount);
           const emptyBatches = Scroller.noteBatch(savedCount);
+          // Set before any message below, so a reset lands on the right one.
+          UI.mediaDirOffline = res.media_dir_offline === true;
+          const offline = UI.mediaDirOffline;
 
           if (savedCount > 0) {
-            UI.updateStatus(`Saved ${savedCount} new`, "success", true);
+            if (offline) {
+              UI.updateStatus(`Saved ${savedCount} · folder offline`, "warning", true);
+            } else {
+              UI.updateStatus(`Saved ${savedCount} new`, "success", true);
+            }
           } else if (!Scroller.active) {
             UI.updateStatus("Nothing new", "neutral", true);
           } else if (emptyBatches >= AUTO_STOP_EMPTY_BATCHES) {
             Scroller.stop();
-            UI.updateStatus("All caught up", "success");
+            if (offline) {
+              UI.updateStatus("Caught up · folder offline", "warning");
+            } else {
+              UI.updateStatus("All caught up", "success");
+            }
           } else {
             UI.updateStatus(
               `Checking older ${emptyBatches}/${AUTO_STOP_EMPTY_BATCHES}`,

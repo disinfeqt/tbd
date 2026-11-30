@@ -81,6 +81,15 @@ func handleExploreAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		fallback := config.Current().MediaDir
+		if patch.ID == "" {
+			fallback = config.Default().MediaDir
+		}
+		if problem := mediaDirProblem(patch.MediaDir, fallback); problem != "" {
+			http.Error(w, problem, http.StatusBadRequest)
+			return
+		}
+
 		if patch.ID == "" {
 			next := config.Current()
 			if patch.MediaDir != nil {

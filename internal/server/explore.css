@@ -412,6 +412,12 @@ header.page h1 button:focus-visible {
   font-size: 12.5px;
   color: var(--ok);
 }
+.fieldproblem {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
 
 /* ---- Subpages (authors / media / timeline) ---- */
 .sphead {
@@ -586,6 +592,19 @@ header.page h1 button:focus-visible {
   border-radius: 3px;
   background: var(--grid);
   overflow: hidden;
+}
+#dltext {
+  overflow-wrap: anywhere;
+}
+#dlstrip.offline {
+  border-color: color-mix(in srgb, var(--warnc) 45%, transparent);
+}
+#dlstrip.offline #dltext {
+  color: var(--warnc);
+  font-weight: 600;
+}
+#dlstrip:has(.dltrack[hidden]) .dlhead {
+  margin-bottom: 0;
 }
 .dlbar {
   height: 100%;

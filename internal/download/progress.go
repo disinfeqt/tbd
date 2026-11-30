@@ -25,6 +25,10 @@ type QueueStatus struct {
 	Paused     int64            `json:"paused"` // excluded by download settings
 	Failed     int64            `json:"failed"`
 	Active     []ActiveDownload `json:"active"`
+	// Offline lists media folders that cannot take files right now (an
+	// unmounted NAS, say); Blocked is how many pending files wait on them.
+	Offline []string `json:"offline"`
+	Blocked int64    `json:"blocked"`
 }
 
 var (
@@ -66,8 +70,17 @@ func Status() (QueueStatus, error) {
 		Where("failed = ?", true).Count(&s.Failed).Error; err != nil {
 		return s, eris.Wrap(err, "failed to count failed media")
 	}
-	if err := pendingQuery().Count(&s.Pending).Error; err != nil {
+	if err := pendingQuery(offlineFolders{}).Count(&s.Pending).Error; err != nil {
 		return s, eris.Wrap(err, "failed to count pending media")
+	}
+	s.Offline = []string{}
+	if offline := checkFolders(); offline.any() {
+		s.Offline = append(s.Offline, offline.dirs...)
+		var movable int64
+		if err := pendingQuery(offline).Count(&movable).Error; err != nil {
+			return s, eris.Wrap(err, "failed to count downloadable media")
+		}
+		s.Blocked = max(s.Pending-movable, 0)
 	}
 	s.Paused = s.Total - s.Downloaded - s.Failed - s.Pending
 	if s.Paused < 0 {

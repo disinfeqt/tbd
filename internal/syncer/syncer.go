@@ -54,6 +54,10 @@ type SyncResponse struct {
 	// batch is in, so the userscript can show the real library size instead of a
 	// per-session tally.
 	LibraryCount int64 `json:"library_count"`
+	// MediaDirOffline says the bookmarks were saved but their files have
+	// nowhere to go yet: the account's media folder is not connected. They
+	// download once it is, so the userscript must not call this a success.
+	MediaDirOffline bool `json:"media_dir_offline,omitempty"`
 }
 
 // screenNameRegex is our last line of defense to extract the username if JSON structural parsing fails.

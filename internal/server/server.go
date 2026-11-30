@@ -120,7 +120,38 @@ func handleSyncRaw(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response := syncer.ProcessSyncRaw(fullResponse, accountID)
+	if response.Success {
+		response.MediaDirOffline = mediaDirOffline(accountID)
+	}
 	writeJSON(w, response)
+}
+
+// mediaDirOffline reports whether this account's downloads have nowhere to go
+// right now. An account that downloads nothing has no use for its folder.
+func mediaDirOffline(accountID string) bool {
+	if videos, images := accounts.Settings(accountID); !videos && !images {
+		return false
+	}
+	return accounts.CheckMediaDir(accounts.MediaDir(accountID)) != nil
+}
+
+// mediaDirProblem vets a media folder before it is saved, creating it when
+// that is safe, so "Saved" is never shown for a folder no file can reach.
+// Empty means "follow the default", which is vetted in its place. It returns
+// what to tell the person, or "" when the folder is fine.
+func mediaDirProblem(value *string, fallback string) string {
+	if value == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(*value)
+	if dir == "" {
+		dir = fallback
+	}
+	if err := accounts.EnsureMediaDir(dir); err != nil {
+		return "Media folder not saved: " + accounts.OfflineReason(err) +
+			". Connect the drive, or choose another folder."
+	}
+	return ""
 }
 
 func handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +189,17 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, known := accounts.Get(accountID); known {
+	_, known := accounts.Get(accountID)
+	fallback := config.Current().MediaDir
+	if !known {
+		fallback = config.Default().MediaDir
+	}
+	if problem := mediaDirProblem(patch.MediaDir, fallback); problem != "" {
+		http.Error(w, problem, http.StatusBadRequest)
+		return
+	}
+
+	if known {
 		if _, err := accounts.Update(accountID, patch.MediaDir, patch.DownloadVideos, patch.DownloadImages); err != nil {
 			logx.Error(eris.Wrap(err, "Failed to save account settings"))
 			http.Error(w, "Failed to save settings", http.StatusInternalServerError)
@@ -206,5 +247,6 @@ func settingsPayload(accountID string) map[string]any {
 		payload["download_images"] = account.DownloadImages
 		payload["account"] = map[string]any{"id": account.ID, "handle": account.Handle}
 	}
+	payload["media_dir_offline"] = mediaDirOffline(accountID)
 	return payload
 }

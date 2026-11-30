@@ -114,6 +114,8 @@ Per-account settings live in the database; the dashboard's `Settings` page is th
 }
 ```
 
+A media folder on a NAS or external drive has to be connected for files to land. While it isn't, bookmarks still sync, but their files wait in the queue (they don't count as failed): the userscript panel says `folder offline` instead of a green success, and the dashboard names the missing folder. Downloads pick up within seconds once it is back. TBD never recreates the path to a missing drive on the local disk; it only creates the last folder of an absolute path, and only when the folder holding it exists.
+
 ## FAQ
 
 **Installed the script but the dashboard says it hasn't connected?**

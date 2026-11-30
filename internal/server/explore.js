@@ -941,6 +941,10 @@ function settingsPanel(title, note, values, patchID) {
   if (note) panel.append(el("p", "", note));
 
   const saved = el("span", "saved");
+  // The app refuses a folder no file could reach (an unplugged NAS, a typo)
+  // and says why; that reason stays up until the next save.
+  const problem = el("p", "fieldproblem");
+  problem.hidden = true;
   const save = async (patch) => {
     let res;
     try {
@@ -952,10 +956,20 @@ function settingsPanel(title, note, values, patchID) {
     } catch {
       res = null;
     }
-    if (!res || !res.ok) {
+    if (!res) {
       alert("Could not save — is the local app running?");
       return;
     }
+    if (!res.ok) {
+      saved.textContent = "";
+      problem.textContent =
+        res.status === 400
+          ? (await res.text()).trim()
+          : "Could not save — check the app's log.";
+      problem.hidden = false;
+      return;
+    }
+    problem.hidden = true;
     accountsCache = await res.json();
     statsCache = null;
     saved.textContent = "Saved";
@@ -979,7 +993,7 @@ function settingsPanel(title, note, values, patchID) {
     if (e.key === "Enter") save({ media_dir: input.value });
   });
   field.append(saveBtn, saved);
-  panel.append(field);
+  panel.append(field, problem);
 
   const toggles = el("div", "toggles");
   const toggle = (label, key) => {
@@ -2095,9 +2109,19 @@ async function pollDownloads() {
   } catch {
     data = null;
   }
+  // Files waiting on an unplugged NAS are pending but going nowhere: they
+  // must not read as "Downloading", and the strip has to say why.
+  const offline = (data && data.offline) || [];
   const busy =
-    !!data && (data.pending > 0 || (data.active || []).length > 0);
-  $("#dlstrip").hidden = !busy;
+    !!data &&
+    (data.pending - (data.blocked || 0) > 0 || (data.active || []).length > 0);
+  $("#dlstrip").hidden = !busy && !offline.length;
+  $("#dlstrip").classList.toggle("offline", offline.length > 0);
+  $(".dltrack").hidden = !busy;
+  if (!busy) {
+    $("#dlpct").textContent = "";
+    $("#dlfiles").textContent = "";
+  }
   if (busy) {
     const target = data.downloaded + data.pending;
     const pct = target ? Math.floor((100 * data.downloaded) / target) : 0;
@@ -2126,7 +2150,17 @@ async function pollDownloads() {
       );
       files.append(row);
     }
-  } else if (dlWasBusy) {
+  }
+  if (offline.length) {
+    $("#dltext").textContent =
+      (offline.length === 1
+        ? "Media folder not connected — " + offline[0]
+        : "Media folders not connected — " + offline.join(", ")) +
+      (data.blocked > 0
+        ? " · " + fmt(data.blocked) + " files wait for it"
+        : "");
+  }
+  if (!busy && dlWasBusy) {
     // Queue just drained — refresh the header stats.
     statsCache = null;
     loadStats().catch(() => {});
