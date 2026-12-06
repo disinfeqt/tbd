@@ -2,8 +2,17 @@
 const $ = (sel, root) => (root || document).querySelector(sel);
 const fmt = (n) => Number(n).toLocaleString("en-US");
 // The one definition of "narrow": the stylesheet's breakpoint, so the
-// layout and the behaviour that depends on it can never disagree.
-const NARROW = matchMedia("(max-width: 720px)");
+// layout and the behaviour that depends on it can never disagree. It
+// means "a phone", not "a small window": a phone on its side, or a
+// folding one opened out (about 950×670), is wider than 720px and still
+// wants the phone layout and the feed — so a short touch screen counts.
+// Keep the query identical to the one in explore.css.
+const NARROW = matchMedia(
+  "(max-width: 720px), (hover: none) and (pointer: coarse) and (max-width: 1024px) and (max-height: 720px)",
+);
+// Nothing hovers on a touch screen, so nothing should be built for it.
+const TOUCH = matchMedia("(hover: none)");
+const REDUCED_MOTION = matchMedia("(prefers-reduced-motion: reduce)");
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -366,15 +375,15 @@ function badgeEl(t) {
 let cols = [];
 let cardNodes = [];
 function colCount() {
-  // Phones get a fixed pair: fitting 240px columns would leave one
-  // stack of oversized cards, and the same query drives the layout.
-  if (NARROW.matches) return 2;
   const grid = $("#grid");
   const gap = parseFloat(getComputedStyle(grid).columnGap) || 14;
-  return Math.max(
-    1,
-    Math.min(4, Math.floor((grid.clientWidth + gap) / (240 + gap))),
-  );
+  // A thumb-held screen reads smaller cards than a monitor does, and a
+  // phone never drops below a pair: fitting 240px columns there would
+  // leave one stack of oversized cards. A folding phone goes from two
+  // columns closed to three or four open.
+  const min = TOUCH.matches ? 180 : 240;
+  const fit = Math.floor((grid.clientWidth + gap) / (min + gap));
+  return Math.max(NARROW.matches ? 2 : 1, Math.min(4, fit));
 }
 function setupColumns() {
   const grid = $("#grid");
@@ -391,17 +400,95 @@ function placeCard(node) {
   for (const c of cols) if (c.offsetHeight < best.offsetHeight) best = c;
   best.append(node);
 }
+/* ---- Holding the reader's place across a resize ----
+   Turning a phone, or opening and shutting a folding one, changes the
+   width under the grid: cards change size, and usually the number of
+   columns with them, so the same scroll offset lands somewhere else in
+   the archive. The card at the top is noted as the reader scrolls and
+   put back where it was once the new layout has settled. */
+function topCard() {
+  // A hit test, not a walk over every card: this runs during scrolling.
+  const x = Math.min(innerWidth / 4, 120);
+  for (const y of [90, 170, 260]) {
+    const hit = document.elementFromPoint(x, y);
+    const node = hit && hit.closest ? hit.closest(".mcard") : null;
+    if (node) return { node, top: node.getBoundingClientRect().top };
+  }
+  return null;
+}
+let gridAnchor = null;
+let anchorTimer = null;
+let resizing = false;
+let lastWidth = innerWidth;
+function noteAnchor() {
+  anchorTimer = null;
+  // The lightbox covers the grid without moving it; keep what we had.
+  if (resizing || lbOpen()) return;
+  gridAnchor = scrollY > 0 ? topCard() : null;
+}
 let resizeTimer = null;
 addEventListener("resize", () => {
+  // The resize scrolls the page itself as the layout shifts; none of
+  // that is the reader, so the note taken before it has to stand.
+  resizing = true;
+  clearTimeout(anchorTimer);
+  anchorTimer = null;
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    if (!cardNodes.length || cols.length === colCount()) return;
-    setupColumns();
-    cardNodes.forEach(placeCard);
+    resizing = false;
+    // Only the width reflows the grid. Safari's toolbar sliding away
+    // mid-scroll changes the height alone and must not move anything.
+    const reflowed = innerWidth !== lastWidth;
+    lastWidth = innerWidth;
+    if (!cardNodes.length || !reflowed) return;
+    if (cols.length !== colCount()) {
+      setupColumns();
+      cardNodes.forEach(placeCard);
+    }
+    const anchor = gridAnchor;
+    if (anchor && anchor.node.isConnected && !$("#grid").hidden)
+      scrollBy(0, anchor.node.getBoundingClientRect().top - anchor.top);
+    noteAnchor();
   }, 150);
 });
 
 /* ---- Cards ---- */
+// Decoded off the main thread and faded in, so a page of thumbnails
+// arriving mid-scroll neither stalls the scroll nor pops into place.
+function thumbImg(src) {
+  const img = document.createElement("img");
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.alt = "";
+  img.className = "fade";
+  const shown = () => img.classList.add("in");
+  img.addEventListener("load", shown, { once: true });
+  img.addEventListener("error", shown, { once: true });
+  img.src = src;
+  return img;
+}
+
+// A card's video, played while the mouse is over it.
+function hoverVideo(c, lead, poster) {
+  const v = document.createElement("video");
+  v.src = videoSrc(lead);
+  if (poster) v.poster = posterSrc(lead);
+  v.muted = true;
+  v.loop = true;
+  v.playsInline = true;
+  // The poster carries the card at rest, so a narrow window never
+  // fetches the video itself; a hover preview wants the metadata ready,
+  // and so does a card with no poster to fall back on.
+  v.preload = poster && NARROW.matches ? "none" : "metadata";
+  c.addEventListener("mouseenter", () => {
+    v.play().catch(() => {});
+  });
+  c.addEventListener("mouseleave", () => {
+    v.pause();
+  });
+  return v;
+}
+
 function card(t) {
   const hasMedia = t.media && t.media.length > 0;
   const c = el("button", "mcard" + (hasMedia ? "" : " tcard"));
@@ -418,30 +505,23 @@ function card(t) {
     if (lead.width && lead.height)
       thumb.style.aspectRatio = lead.width + " / " + lead.height;
     if (lead.file && !lead.missing) {
-      if (isMotion(lead)) {
-        const v = document.createElement("video");
-        v.src = videoSrc(lead);
-        v.poster = posterSrc(lead);
-        v.muted = true;
-        v.loop = true;
-        v.playsInline = true;
-        // The poster carries the card at rest, so a phone never fetches
-        // the video itself; a mouse still gets its hover preview, which
-        // wants the metadata ready.
-        v.preload = NARROW.matches ? "none" : "metadata";
-        c.addEventListener("mouseenter", () => {
-          v.play().catch(() => {});
-        });
-        c.addEventListener("mouseleave", () => {
-          v.pause();
-        });
-        thumb.append(v);
-      } else {
-        const img = document.createElement("img");
-        img.src = mediaSrc(lead);
-        img.loading = "lazy";
-        img.alt = "";
+      if (!isMotion(lead)) {
+        thumb.append(thumbImg(mediaSrc(lead)));
+      } else if (TOUCH.matches) {
+        // No mouse, no hover preview — so the card is just its poster.
+        // A <video> per card is the heaviest thing a long grid can
+        // carry on a phone, and iOS only keeps so many of them alive.
+        const img = thumbImg(posterSrc(lead));
+        // No poster means the app has no ffmpeg; the video element is
+        // then the only thing that can draw a frame at all.
+        img.addEventListener(
+          "error",
+          () => img.replaceWith(hoverVideo(c, lead, false)),
+          { once: true },
+        );
         thumb.append(img);
+      } else {
+        thumb.append(hoverVideo(c, lead, true));
       }
     } else {
       thumb.classList.add("pending");
@@ -630,11 +710,17 @@ $("#fixall").addEventListener("click", async () => {
 });
 
 /* ---- Infinite loading ---- */
+// How far ahead of the reader the next page is fetched: a thumb flick
+// covers a couple of screens before it settles, and the grid should
+// already be there when it does.
+const LOAD_AHEAD = 1400;
 let loadingMore = false;
 let loadGen = 0; // bumped on every filter reset to cancel stale appends
 function sentinelNear() {
   const s = $("#more");
-  return !s.hidden && s.getBoundingClientRect().top < innerHeight + 600;
+  return (
+    !s.hidden && s.getBoundingClientRect().top < innerHeight + LOAD_AHEAD
+  );
 }
 // The one way to pull the next page, whoever asks: the grid's sentinel,
 // the feed running out of panes, or the panel's next arrow. Returns how
@@ -660,7 +746,7 @@ new IntersectionObserver(
   (entries) => {
     if (entries.some((entry) => entry.isIntersecting)) maybeLoadMore();
   },
-  { rootMargin: "600px 0px" },
+  { rootMargin: LOAD_AHEAD + "px 0px" },
 ).observe($("#more"));
 
 // The pinned filter row steps aside on the way down and returns on the
@@ -670,6 +756,8 @@ let lastScrollY = scrollY;
 addEventListener(
   "scroll",
   () => {
+    if (!anchorTimer && !resizing)
+      anchorTimer = setTimeout(noteAnchor, 150);
     const y = scrollY;
     if (Math.abs(y - lastScrollY) < 6) return;
     document.body.classList.toggle("scrolldown", y > lastScrollY && y > 80);
@@ -1239,7 +1327,13 @@ async function renderTimeline(body) {
 /* ---- Lightbox ---- */
 let lbIndex = 0;
 let lbMediaIndex = 0;
+const lbOpen = () => $("#lb").classList.contains("open");
+const lbIsFeed = () => $("#lb").classList.contains("feed");
+
 function openLb(i) {
+  // A tap can land on the grid while the last close is still shrinking.
+  if (lbCloseDone) lbCloseDone();
+  const wasOpen = lbOpen();
   lbIndex = i;
   lbMediaIndex = 0;
   resetFeed();
@@ -1248,29 +1342,172 @@ function openLb(i) {
   $("#lb").classList.remove("chrome");
   $("#lb").classList.add("open");
   document.body.style.overflow = "hidden";
-  if (asFeed) openFeed(i);
-  else fillLb();
+  // While a close's own step back is still on its way, the entry it is
+  // about to pop is the one this would push; popstate adds ours after.
+  if (!lbHistory && !lbBackPending) pushLbEntry();
+  if (asFeed) {
+    openFeed(i);
+    if (!wasOpen) growFromCard(i);
+  } else fillLb();
 }
-function closeLb() {
-  $("#lb").classList.remove("open");
+
+/* ---- Back closes the lightbox ----
+   On a phone the way out of anything is the back gesture, and without an
+   entry of its own the lightbox would hand that gesture to whatever page
+   came before the app. Opening pushes one; closing by any other route
+   steps back over it, so the stack never grows. */
+let lbHistory = false; // our entry is on top of the stack
+let lbBackPending = false; // we asked for a step back; popstate is due
+
+function pushLbEntry() {
+  history.pushState({ lb: 1 }, "");
+  lbHistory = true;
+}
+addEventListener("popstate", () => {
+  if (lbBackPending) {
+    lbBackPending = false;
+    // Reopened before the step back landed: it still needs its entry.
+    if (lbOpen() && !lbCloseDone && !lbHistory) pushLbEntry();
+  } else if (lbOpen()) {
+    lbHistory = false;
+    closeLb("back");
+  }
+  // The entry now on top may predate a filter set from inside the
+  // lightbox; the address bar should say what is on screen.
+  syncURL();
+});
+// Where the grid sits afterwards is decided here (see revealCard), and
+// an infinite grid has nothing to restore to after a reload anyway.
+if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+
+/* ---- Closing ----
+   how: undefined — the reader closed it; shrink back into its card.
+        "back"    — the back gesture; the system already animated.
+        "gone"    — the grid underneath is about to change, so there is
+                    no card to go back to. */
+let lbCloseDone = null; // finishes a close that is still animating
+
+function closeLb(how) {
+  const lb = $("#lb");
+  if (!lbOpen() || lbCloseDone) return;
+  if (lbHistory) {
+    lbHistory = false;
+    lbBackPending = true;
+    history.back();
+  }
+  const feed = lbIsFeed();
   document.body.style.overflow = "";
-  $("#lbmedia").textContent = ""; // stop any playing video
-  resetFeed();
+  // Swiping through the feed leaves the grid where it was opened;
+  // bring it to the bookmark the reader ended on.
+  if (feed && how !== "gone") revealCard(lbIndex);
+
+  const done = () => {
+    lbCloseDone = null;
+    lb.style.pointerEvents = "";
+    lb.classList.remove("open");
+    releaseVideos($("#lbmedia")); // stop any playing video
+    $("#lbmedia").textContent = "";
+    resetFeed();
+  };
+  const to = feed && !how && !REDUCED_MOTION.matches && cardFrame(lbIndex);
+  if (!to) return done();
+
+  const anim = lb.animate(
+    [
+      { ...FULL_FRAME, opacity: 1 },
+      { opacity: 1, offset: 0.75 },
+      { ...to, opacity: 0 },
+    ],
+    { duration: 240, easing: "cubic-bezier(0.3, 0, 0.2, 1)", fill: "forwards" },
+  );
+  lb.style.pointerEvents = "none";
+  const finish = () => {
+    anim.cancel();
+    done();
+  };
+  lbCloseDone = finish;
+  anim.finished.then(
+    () => lbCloseDone === finish && finish(),
+    () => {},
+  );
 }
-// Crossing the breakpoint with the lightbox open rebuilds it in the
-// other mode, on the bookmark that was showing.
+
+/* ---- Card ⇄ feed transition ----
+   The feed grows out of the card that was tapped and shrinks back into
+   the card it ends on, so the two read as one surface instead of a page
+   swapped for another. Media sits centred in a pane at the pane's full
+   width, so scaling the whole feed down to the card's width lands the
+   media on the thumbnail; the clip trims the rest of the screen away. */
+const FULL_FRAME = {
+  transform: "translate(0px, 0px) scale(1)",
+  clipPath: "inset(0px 0px round 0px)",
+};
+function cardFrame(i) {
+  const node = cardNodes[i];
+  if (!node || !node.isConnected) return null;
+  const r = (node.querySelector(".thumb") || node).getBoundingClientRect();
+  const lb = $("#lb");
+  const w = lb.clientWidth;
+  const h = lb.clientHeight;
+  if (!w || !h || !r.width || r.bottom <= 0 || r.top >= h) return null;
+  const s = r.width / w;
+  const dx = r.left + r.width / 2 - w / 2;
+  const dy = r.top + r.height / 2 - h / 2;
+  const crop = Math.max(0, (h - r.height / s) / 2);
+  return {
+    transform: `translate(${dx}px, ${dy}px) scale(${s})`,
+    clipPath: `inset(${crop}px 0px round ${12 / s}px)`,
+  };
+}
+function growFromCard(i) {
+  if (REDUCED_MOTION.matches) return;
+  const from = cardFrame(i);
+  if (!from) return;
+  $("#lb").animate(
+    [
+      { ...from, opacity: 0 },
+      { opacity: 1, offset: 0.25 },
+      { ...FULL_FRAME, opacity: 1 },
+    ],
+    { duration: 280, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+  );
+}
+function revealCard(i) {
+  const node = cardNodes[i];
+  if (!node || !node.isConnected) return;
+  const r = node.getBoundingClientRect();
+  // 64px clears the pinned filter row.
+  if (r.top < 64 || r.bottom > innerHeight)
+    node.scrollIntoView({ block: "center" });
+}
+
+// Dropping a <video> from the page does not make iOS let go of its
+// decoder, and it only hands out a few: after enough swipes a feed that
+// merely removes them stops being able to play anything. Emptying the
+// element first gives the decoder — and the download — back.
+function releaseVideos(root) {
+  for (const v of root.querySelectorAll("video")) {
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+  }
+}
+
 NARROW.addEventListener("change", () => {
   // The userscript alert appears and disappears across the breakpoint.
   if (lastStats) renderStatline(lastStats);
-  if ($("#lb").classList.contains("open")) openLb(lbIndex);
+  // Crossing the breakpoint with the lightbox open rebuilds it in the
+  // other mode, on the bookmark that was showing.
+  if (lbOpen() && !lbCloseDone) openLb(lbIndex);
 });
 
 /* ---- Mobile feed ----
    One pane per bookmark, snapped to the viewport, so the browser owns
-   the scrolling physics. Panes carry only media: the author, text and
-   actions stay in the single .lb-side, overlaid and refilled as the
-   showing pane changes. Only the three panes around the reader hold
-   real media — the rest are empty boxes of the right height. */
+   the scrolling physics. A pane carries its media and one line saying
+   who posted it; the text and actions stay in the single .lb-side,
+   brought up over the showing pane by a tap and refilled as that pane
+   changes. Only the three panes around the reader hold anything real —
+   the rest are empty boxes of the right height. */
 let feedPanes = [];
 let feedObserver = null;
 let feedLive = false;
@@ -1287,9 +1524,11 @@ function resetFeed() {
   if (feedObserver) feedObserver.disconnect();
   feedObserver = null;
   feedLive = false;
+  realigning = false;
   feedPanes = [];
   filledPanes.clear();
   const box = $("#lbfeed");
+  releaseVideos(box);
   box.textContent = "";
   box.style.scrollSnapType = ""; // a close can race growFeed's restore
   box.hidden = true;
@@ -1330,7 +1569,7 @@ function appendPanes(count) {
 }
 
 function onFeedPane(entries) {
-  if (!feedLive) return;
+  if (!feedLive || realigning) return;
   for (const e of entries) {
     if (!e.isIntersecting) continue;
     const i = Number(e.target.dataset.i);
@@ -1377,11 +1616,63 @@ function growFeed() {
 function windowPanes(i) {
   for (const j of [...filledPanes]) if (Math.abs(j - i) > 1) clearPane(j);
   for (const j of [i - 1, i, i + 1]) fillPane(j);
+  // The next swipe almost always goes forward, so the pane below gets
+  // to buffer ahead and the one behind only keeps what it has. The pane
+  // after that has nothing but its still fetched, so it is never blank
+  // when it first slides into view.
+  setPreload(i - 1, "metadata");
+  setPreload(i, "auto");
+  setPreload(i + 1, "auto");
+  warmPane(i + 2);
   pausePane(i - 1);
   pausePane(i + 1);
   playPane(i);
   bindControls();
   cancelTap();
+}
+
+function setPreload(j, how) {
+  const pane = feedPanes[j];
+  if (!pane) return;
+  for (const v of pane.querySelectorAll("video")) v.preload = how;
+}
+
+// What a pane shows before anything of its own has loaded.
+const stillSrc = (m) => (isMotion(m) ? posterSrc(m) : mediaSrc(m));
+const hasFile = (m) => !!m && !!m.file && !m.missing;
+
+function warmPane(j) {
+  const t = state.items[j];
+  const lead = t && t.media && t.media[0];
+  if (hasFile(lead)) new Image().src = stillSrc(lead);
+}
+
+// Who posted it, riding at the foot of its own pane so it travels with
+// the media through a swipe instead of changing underneath it.
+function paneCaption(t) {
+  const cap = el("div", "lb-cap lb-author");
+  const who = el("span", "who");
+  who.append(
+    el("b", "", t.name || t.screen_name || "unknown"),
+    el("span", "", "@" + (t.screen_name || "unknown")),
+  );
+  cap.append(avatarEl(t), who);
+  return cap;
+}
+
+// Media rarely has the screen's shape — least of all on a folding
+// phone, where an upright video leaves more than half the display
+// empty. A dim, blurred copy of the same picture fills what is left.
+function ambientEl(item) {
+  const img = document.createElement("img");
+  img.className = "lb-amb";
+  img.alt = "";
+  img.decoding = "async";
+  img.setAttribute("aria-hidden", "true");
+  // No poster (no ffmpeg) just leaves the bars black, as before.
+  img.addEventListener("error", () => img.remove(), { once: true });
+  img.src = stillSrc(item);
+  return img;
 }
 
 function fillPane(j) {
@@ -1396,17 +1687,18 @@ function fillPane(j) {
     quote.append(linkify(t.full_text || "(no text)"));
     const slide = el("div", "lb-slide");
     slide.append(quote);
-    pane.append(slide);
+    pane.append(slide, paneCaption(t));
     return;
   }
 
   const track = el("div", "lb-track");
   for (const item of media) {
     const slide = el("div", "lb-slide");
+    if (hasFile(item)) slide.append(ambientEl(item));
     slide.append(lbMediaEl(item, true));
     track.append(slide);
   }
-  pane.append(track);
+  pane.append(track, paneCaption(t));
   if (media.length < 2) return;
 
   const dots = el("div", "lb-dots");
@@ -1415,7 +1707,10 @@ function fillPane(j) {
   track.addEventListener(
     "scroll",
     () => {
+      // A resize scrolls the track too, mid-way through being put right.
+      if (realigning) return;
       const at = slideIndex(track);
+      track.dataset.at = String(at);
       for (const [k, dot] of [...dots.children].entries())
         dot.classList.toggle("on", k === at);
       if (j !== lbIndex) return;
@@ -1432,8 +1727,43 @@ function clearPane(j) {
   const pane = feedPanes[j];
   if (!pane) return;
   filledPanes.delete(j);
-  pane.textContent = ""; // drops the <video>, stopping its download
+  releaseVideos(pane); // stops the download and frees the decoder
+  pane.textContent = "";
 }
+
+/* ---- Rotating, unfolding ----
+   Every pane is one viewport tall, so a viewport that changes size —
+   the phone turned on its side, a folding one opened or shut, Safari's
+   toolbar coming and going — leaves the old scroll offset pointing at a
+   different bookmark. Put the reader back on theirs before the observer
+   has a chance to believe the new one. */
+let realigning = false;
+function realignFeed() {
+  if (!feedLive) return;
+  const box = $("#lbfeed");
+  const settle = () => {
+    box.scrollTop = lbIndex * box.clientHeight;
+    for (const j of filledPanes) {
+      const track = feedPanes[j] && feedPanes[j].querySelector(".lb-track");
+      if (track)
+        track.scrollLeft = Number(track.dataset.at || 0) * track.clientWidth;
+    }
+  };
+  settle();
+  if (realigning) return;
+  // Panes sliding past while the layout lands are not the reader moving.
+  realigning = true;
+  // Layout — and iOS's own re-snap — can take another frame to land.
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      if (!realigning) return; // closed in the meantime
+      settle();
+      realigning = false;
+    }),
+  );
+}
+if (typeof ResizeObserver !== "undefined")
+  new ResizeObserver(realignFeed).observe($("#lbfeed"));
 
 const slideIndex = (track) =>
   Math.round(track.scrollLeft / (track.clientWidth || 1));
@@ -1562,17 +1892,26 @@ function toggleChrome() {
 const DOUBLE_TAP_MS = 260;
 const SEEK_STEP = 10;
 let tapTimer = null;
+let tapUndo = null;
 let jumpTimer = null;
 
 function cancelTap() {
   clearTimeout(tapTimer);
   tapTimer = null;
+  tapUndo = null;
 }
 
+// Pausing is the one thing a tap does that has to feel immediate, so a
+// tap in the middle acts at once and a second tap takes it back before
+// jumping. Showing the tweet can afford the wait, and has to take it:
+// the edges are where double taps land, and the overlay would flash up
+// and away under every one of them.
 function onPaneTap(e) {
   if (!ctlVideo) return toggleChrome();
   if (tapTimer) {
+    const undo = tapUndo;
     cancelTap();
+    if (undo) undo();
     seekBy(e.clientX < innerWidth / 2 ? -SEEK_STEP : SEEK_STEP);
     return;
   }
@@ -1583,10 +1922,14 @@ function onPaneTap(e) {
   const centered =
     Math.abs(e.clientX - innerWidth / 2) < innerWidth / 4 &&
     Math.abs(e.clientY - innerHeight / 2) < innerHeight / 4;
+  if (centered && !revived) {
+    togglePlay();
+    tapUndo = togglePlay;
+  }
   tapTimer = setTimeout(() => {
     tapTimer = null;
+    tapUndo = null;
     if (!centered) toggleChrome();
-    else if (!revived) togglePlay();
   }, DOUBLE_TAP_MS);
 }
 
@@ -1761,6 +2104,12 @@ function lbMediaEl(item, feed) {
       // so native controls would only collide with the overlay.
       v.loop = true;
       v.muted = gif;
+      // The poster is a small frame stretched over the screen, and a
+      // video keeps showing it until it plays — even once its own first
+      // frame is decoded and sharp. Step aside as soon as that is true.
+      v.addEventListener("loadeddata", () => v.removeAttribute("poster"), {
+        once: true,
+      });
     } else if (gif) {
       v.muted = true;
       v.loop = true;
@@ -1771,6 +2120,7 @@ function lbMediaEl(item, feed) {
     return v;
   }
   const img = document.createElement("img");
+  img.decoding = "async";
   img.src = mediaSrc(item);
   img.alt = "";
   return img;
@@ -1921,10 +2271,10 @@ $("#lbnext").addEventListener("click", async () => {
   }
 });
 addEventListener("keydown", (e) => {
-  if (!$("#lb").classList.contains("open")) return;
+  if (!lbOpen()) return;
   if (e.key === "Escape") return closeLb();
   // The feed scrolls itself; only the panel has arrows to drive.
-  if (NARROW.matches) return;
+  if (lbIsFeed()) return;
   // Arrows step through a tweet's own media first, then move on to the
   // previous/next tweet.
   if (e.key === "ArrowLeft" && !stepLbMedia(-1)) $("#lbprev").click();
@@ -1932,7 +2282,7 @@ addEventListener("keydown", (e) => {
 });
 function filterAuthor(handle) {
   state.author = handle;
-  closeLb();
+  closeLb("gone");
   resetAndLoad();
   scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -2008,7 +2358,7 @@ async function removeTweet(deleteFiles) {
   updateCount();
   if (state.type === "missing") resetFixAll(!state.items.length);
   renderTabs();
-  closeLb();
+  closeLb("gone");
 }
 $("#lbreveal").addEventListener("click", async () => {
   const t = state.items[lbIndex];

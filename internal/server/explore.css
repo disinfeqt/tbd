@@ -61,12 +61,17 @@ body {
 }
 /* Standalone (home-screen) mode draws under the status bar and home
    indicator; the insets keep the page clear of both and are zero anywhere
-   else. */
+   else. On its side — or opened out, for a folding phone — the camera and
+   the system's own bars sit down one edge instead, so the side gutters
+   give way to those insets too. */
 main {
+  --gutter: 20px;
+  --gl: max(var(--gutter), env(safe-area-inset-left));
+  --gr: max(var(--gutter), env(safe-area-inset-right));
   max-width: 1280px;
   margin: 0 auto;
-  padding: calc(24px + env(safe-area-inset-top)) 20px
-    calc(72px + env(safe-area-inset-bottom));
+  padding: calc(24px + env(safe-area-inset-top)) var(--gr)
+    calc(72px + env(safe-area-inset-bottom)) var(--gl);
 }
 
 /* ---- Header: identity + one quiet stats line ---- */
@@ -905,6 +910,19 @@ header.page h1 button:focus-visible {
   height: 100%;
   object-fit: cover;
 }
+/* Arriving thumbnails ease in over the placeholder instead of popping. */
+.thumb img.fade {
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+.thumb img.fade.in {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .thumb img.fade {
+    transition: none;
+  }
+}
 .thumb.pending {
   aspect-ratio: 4 / 3;
   display: grid;
@@ -1435,11 +1453,16 @@ header.page h1 button:focus-visible {
 
 /* ---- Narrow screens ----
    The rules above assume room for several columns and a mouse; this is
-   the one place that stops assuming either. */
-@media (max-width: 720px) {
+   the one place that stops assuming either. "Narrow" means a phone, so
+   the second clause keeps one that is wider than 720px — on its side, or
+   a folding one opened out — in this layout instead of handing it the
+   desktop's. explore.js matches the same query; keep the two identical. */
+@media (max-width: 720px),
+  (hover: none) and (pointer: coarse) and (max-width: 1024px) and (max-height: 720px) {
   main {
-    padding: calc(16px + env(safe-area-inset-top)) 12px
-      calc(56px + env(safe-area-inset-bottom));
+    --gutter: 12px;
+    padding-top: calc(16px + env(safe-area-inset-top));
+    padding-bottom: calc(56px + env(safe-area-inset-bottom));
   }
 
   /* Title, account and menu share the top line. Unwrapping .headright
@@ -1498,8 +1521,8 @@ header.page h1 button:focus-visible {
     position: sticky;
     top: env(safe-area-inset-top);
     z-index: 20;
-    margin: 0 -12px 10px;
-    padding: 8px 12px;
+    margin: 0 calc(-1 * var(--gr)) 10px calc(-1 * var(--gl));
+    padding: 8px var(--gr) 8px var(--gl);
     background: color-mix(in srgb, var(--page) 92%, transparent);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
@@ -1569,6 +1592,11 @@ header.page h1 button:focus-visible {
    desktop panel and none of it needs a media query of its own. */
 #lb.feed {
   padding: 0;
+  /* The panel covers every pixel, so blurring the page behind it is work
+     nobody sees — and work the open and close transitions would redo on
+     every frame. */
+  background: #000;
+  backdrop-filter: none;
 }
 #lb.feed .lb-panel {
   display: block;
@@ -1606,6 +1634,12 @@ header.page h1 button:focus-visible {
   /* stop: always keeps a fast flick from skipping past bookmarks. */
   scroll-snap-align: start;
   scroll-snap-stop: always;
+  /* The pane takes taps, and iOS would flash its grey highlight across
+     the whole screen for each one. A swipe that starts on the caption
+     should not select it either. */
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
 }
 /* A tweet's own media sits on a horizontal track, so a sideways swipe
    moves through the set while a vertical one moves to the next tweet. */
@@ -1621,24 +1655,53 @@ header.page h1 button:focus-visible {
   display: none;
 }
 .lb-slide {
+  position: relative;
+  isolation: isolate;
   flex: none;
   width: 100%;
   display: grid;
   place-items: center;
   overflow: hidden;
   scroll-snap-align: center;
+  /* Media keeps clear of a camera or system bar down the side; the
+     backdrop behind it does not have to. */
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
+/* The element is always the size of the pane and the picture is fitted
+   inside it, so nothing changes size when a poster gives way to its
+   video or when the video's own dimensions arrive. A video fills the
+   width like any feed; a photo is never blown up past its own pixels. */
 .lb-slide img,
 .lb-slide video {
-  max-width: 100%;
-  max-height: 100%;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   object-fit: contain;
+}
+.lb-slide img {
+  object-fit: scale-down;
+}
+/* The same picture, blurred and dimmed, behind whatever the media does
+   not cover. Oversized so the blur has no soft edge inside the pane. */
+.lb-slide .lb-amb {
+  position: absolute;
+  inset: -48px;
+  z-index: -1;
+  width: calc(100% + 96px);
+  height: calc(100% + 96px);
+  object-fit: cover;
+  filter: blur(28px) brightness(0.45) saturate(1.3);
+  pointer-events: none;
 }
 .lb-slide .pending {
   color: rgba(255, 255, 255, 0.7);
   font-size: 13px;
 }
 .lb-slide .lb-quote {
+  max-width: 34em;
+  -webkit-user-select: text;
+  user-select: text;
   padding: 32px 24px;
   font-size: 18px;
   line-height: 1.55;
@@ -1745,16 +1808,26 @@ header.page h1 button:focus-visible {
   font-size: 24px;
   text-indent: 4px;
   pointer-events: none;
+  animation: lb-pop 0.16s ease-out;
+}
+@keyframes lb-pop {
+  from {
+    opacity: 0;
+    scale: 1.35;
+  }
 }
 
-/* The one .lb-side follows whichever pane is showing, as an overlay. */
-#lb.feed .lb-side {
+/* Two overlays share one place at the foot of the screen. Each pane
+   carries its own author line (.lb-cap), which scrolls with it; a tap on
+   the media swaps that for the one .lb-side — the whole tweet, its
+   actions and the way out — and another tap swaps it back. */
+#lb.feed .lb-side,
+.lb-cap {
   position: absolute;
   inset: auto 0 0 0;
-  max-height: 38%;
-  overflow: hidden;
-  gap: 5px;
-  padding: 22px 14px calc(10px + env(safe-area-inset-bottom));
+  padding: 22px max(14px, env(safe-area-inset-right))
+    calc(10px + env(safe-area-inset-bottom))
+    max(14px, env(safe-area-inset-left));
   background: linear-gradient(
     180deg,
     transparent,
@@ -1766,14 +1839,34 @@ header.page h1 button:focus-visible {
      takes taps until the tweet has been asked for. */
   pointer-events: none;
 }
-/* The author is all that rides over the video; a tap on the media brings
-   the rest of the tweet up — the way out included — and another sends it
-   back. Collapsing them out of the flow shrinks the gradient with them. */
-#lb.feed:not(.chrome) .lb-text,
-#lb.feed:not(.chrome) .lb-date,
-#lb.feed:not(.chrome) .lb-actions,
-#lb.feed:not(.chrome) .lb-close {
+#lb.feed .lb-side {
+  /* A share of a tall screen; on a short one — a phone on its side —
+     enough to hold every row regardless. */
+  max-height: max(38%, 250px);
+  overflow: hidden;
+  gap: 5px;
+}
+#lb.feed:not(.chrome) .lb-side,
+#lb.feed:not(.chrome) .lb-close,
+#lb.feed.chrome .lb-cap {
   display: none;
+}
+#lb.feed.chrome .lb-side,
+#lb.feed.chrome .lb-close {
+  animation: lb-rise 0.18s ease-out;
+}
+@keyframes lb-rise {
+  from {
+    opacity: 0;
+    translate: 0 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #lb.feed.chrome .lb-side,
+  #lb.feed.chrome .lb-close,
+  #lb.feed.hasvideo.paused .lb-pause {
+    animation: none;
+  }
 }
 #lb.feed.chrome .lb-progress,
 #lb.feed.chrome .lb-author,
@@ -1967,7 +2060,7 @@ header.page h1 button:focus-visible {
 }
 #lb.feed .lb-close {
   top: calc(10px + env(safe-area-inset-top));
-  right: 10px;
+  right: max(10px, env(safe-area-inset-right));
   color: #fff;
   background: rgba(0, 0, 0, 0.45);
   border-color: rgba(255, 255, 255, 0.3);
@@ -2010,5 +2103,20 @@ header.page h1 button:focus-visible {
   .mcard:hover {
     transform: none;
     box-shadow: 0 0 0 1px var(--border);
+  }
+  /* The lift never happens here, so neither should the layer kept ready
+     for it: one per card is hundreds of screen-sized textures down a
+     long archive, which is what makes a phone stutter and then reload
+     the page. The feed opening is the tap's feedback, so the grey flash
+     iOS lays over a tapped button only gets in its way. */
+  .mcard {
+    will-change: auto;
+    transition: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* A blur behind every badge is re-run for each one on every frame of
+     a scroll. */
+  .badge {
+    backdrop-filter: none;
   }
 }
